@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(MergeRegSandboxIR LANGUAGES C CXX)
+find_package(LLVM 23.1.6 REQUIRED CONFIG)
+
+add_executable(sandbox-merge SandboxMerge.cpp)
+target_compile_features(sandbox-merge PRIVATE cxx_std_17)
+target_include_directories(sandbox-merge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+add_definitions(${LLVM_DEFINITIONS})
+if(TARGET LLVM)
+  target_link_libraries(sandbox-merge PRIVATE LLVM)
+else()
+  llvm_map_components_to_libnames(llvm_libs Core IRReader SandboxIR
+    TransformUtils Object nativecodegen)
+  target_link_libraries(sandbox-merge PRIVATE ${llvm_libs})
+endif()
