@@ -1,8 +1,13 @@
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/DebugInfo.h"
@@ -19,6 +24,14 @@
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
+#ifdef MERGEREG_LTO_PLUGIN
+#include "llvm/Plugins/PassPlugin.h"
+#include <chrono>
+#include <cstdlib>
+#endif
+#ifdef MERGEREG_HAVE_REFERENCE_SEARCH
+#include "experiments/lto/comparators/ReferenceSearch.h"
+#endif
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/FileSystem.h"
@@ -34,34 +47,46 @@
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/CodeExtractor.h"
+#include "llvm/Transforms/Utils/FunctionComparator.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 using namespace llvm;
 
+#ifdef MERGEREG_LTO_PLUGIN
+constexpr bool UseLTOLowering = true;
+#else
+constexpr bool UseLTOLowering = false;
+#endif
+
 namespace {
+enum class AlignmentKind { LCS, RunAware, Positional };
+
+#ifndef MERGEREG_LTO_PLUGIN
 cl::opt<std::string> Input(cl::Positional, cl::Required,
                            cl::desc("<input IR>"));
 cl::opt<std::string> Output("o", cl::init("-"), cl::desc("Output LLVM IR"));
-cl::opt<std::string> Left("left", cl::Required,
+cl::opt<std::string> Left("left",
                           cl::desc("Left region: function[:block,block,...]"));
 cl::opt<std::string>
-    Right("right", cl::Required,
+    Right("right",
           cl::desc("Right region: function[:block,block,...]"));
 cl::opt<bool> Force("force",
                     cl::desc("Allow merges without an estimated saving"));
 cl::opt<std::string>
     SizeTarget("size-target",
                cl::desc("LLVM target triple for object code-size comparison"));
-enum class AlignmentKind { LCS, RunAware, Positional };
 cl::opt<AlignmentKind> Alignment(
     "alignment", cl::init(AlignmentKind::LCS),
     cl::desc("Instruction alignment inside candidate basic blocks"),
@@ -78,6 +103,12 @@ cl::opt<bool> ShareLoopLatch(
     "share-loop-latch",
     cl::desc(
         "Share loop-carried values and the latch in eligible block pairs"));
+#else
+constexpr AlignmentKind Alignment = AlignmentKind::LCS;
+constexpr bool Force = false;
+constexpr bool MergeStats = false;
+constexpr bool ShareLoopLatch = true;
+#endif
 
 void reportStats(json::Object Stats) {
   errs() << "mergereg-stats: " << json::Value(std::move(Stats)) << '\n';
@@ -152,9 +183,28 @@ bool supportedType(Type *Ty) {
                            !Ty->containsNonLocalTargetExtType());
 }
 
+bool isShareableIntrinsic(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::smin:
+  case Intrinsic::smax:
+  case Intrinsic::umin:
+  case Intrinsic::umax:
+  case Intrinsic::fma:
+  case Intrinsic::fmuladd:
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
+  case Intrinsic::fshl:
+  case Intrinsic::fshr:
+    return true;
+  default:
+    return false;
+  }
+}
+
 bool supportedCall(const CallInst &CI) {
   const Function *Callee = CI.getCalledFunction();
-  if (Callee && Callee->isIntrinsic())
+  if (Callee && Callee->isIntrinsic() &&
+      !isShareableIntrinsic(Callee->getIntrinsicID()))
     return isa<LifetimeIntrinsic, MemIntrinsic>(CI);
   for (unsigned I = 0; I < CI.arg_size(); ++I)
     if (CI.paramHasAttr(I, Attribute::InAlloca) ||
@@ -173,6 +223,8 @@ bool supportedInstruction(const Instruction &I, bool AllowAlloca) {
   if (I.isTerminator())
     return isa<CondBrInst, UncondBrInst, SwitchInst, ReturnInst,
                UnreachableInst>(I);
+  if (UseLTOLowering && isa<NoAliasScopeDeclInst>(I))
+    return AllowAlloca;
   if (auto *CI = dyn_cast<CallInst>(&I))
     return supportedCall(*CI);
   if (auto *AI = dyn_cast<AllocaInst>(&I))
@@ -180,8 +232,13 @@ bool supportedInstruction(const Instruction &I, bool AllowAlloca) {
   return !isa<VAArgInst>(I);
 }
 
-bool supportedFunction(const Function &F) {
-  if (F.isVarArg() || F.getCallingConv() != CallingConv::C || F.hasGC() ||
+bool supportedFunction(const Function &F, bool Whole = true) {
+  // Full LTO may mark internal functions fastcc. Replacing their bodies
+  // preserves their entry-point ABI and uses the helper's own convention.
+  const auto CC = F.getCallingConv();
+  const bool SupportedCC = CC == CallingConv::C ||
+                           (CC == CallingConv::Fast && F.hasLocalLinkage());
+  if (F.isVarArg() || !SupportedCC || F.hasGC() ||
       F.hasPersonalityFn() || F.hasPrefixData() || F.hasPrologueData() ||
       F.hasSection() ||
       F.getAddressSpace() !=
@@ -210,6 +267,15 @@ bool supportedFunction(const Function &F) {
       case Attribute::ReadOnly:
       case Attribute::WriteOnly:
         break;
+      case Attribute::DeadOnReturn:
+      case Attribute::DeadOnUnwind:
+      case Attribute::Initializes:
+      case Attribute::Writable:
+        // Region merging leaves these memory contracts on the original
+        // function boundary. Whole-function merging can erase that boundary.
+        if (Whole)
+          return false;
+        break;
       default:
         return false;
       }
@@ -236,6 +302,7 @@ bool supportedFunction(const Function &F) {
     case Attribute::AlwaysInline:
     case Attribute::Cold:
     case Attribute::Hot:
+    case Attribute::InlineHint:
     case Attribute::Memory:
     case Attribute::MinSize:
     case Attribute::MustProgress:
@@ -262,7 +329,7 @@ bool supportedFunction(const Function &F) {
 }
 
 Error checkRegion(const Region &R) {
-  if (!supportedFunction(*R.Parent))
+  if (!supportedFunction(*R.Parent, R.isWhole()))
     return failure("unsupported function attributes or ABI in @" +
                    R.Parent->getName());
   SmallVector<BasicBlock *> Check(R.Blocks);
@@ -327,10 +394,19 @@ bool canShare(const Instruction &A, const Instruction &B) {
     return false;
   if (auto *Call = dyn_cast<CallInst>(&A)) {
     auto &Other = cast<CallInst>(B);
-    return Call->getCalledFunction() &&
-           !Call->getCalledFunction()->isIntrinsic() &&
-           Call->getCalledFunction() == Other.getCalledFunction() &&
-           Call->getAttributes() == Other.getAttributes();
+    const Function *Callee = Call->getCalledFunction();
+    if (!Callee || Callee != Other.getCalledFunction() ||
+        Call->getAttributes() != Other.getAttributes())
+      return false;
+    if (!Callee->isIntrinsic())
+      return true;
+    if (!isShareableIntrinsic(Callee->getIntrinsicID()))
+      return false;
+    for (unsigned I = 0; I < Call->arg_size(); ++I)
+      if (Callee->hasParamAttribute(I, Attribute::ImmArg) &&
+          Call->getArgOperand(I) != Other.getArgOperand(I))
+        return false;
+    return true;
   }
   if (auto *GEP = dyn_cast<GetElementPtrInst>(&A)) {
     auto &Other = cast<GetElementPtrInst>(B);
@@ -352,19 +428,27 @@ struct Block {
   SmallVector<std::pair<unsigned, unsigned>> OpcodeCounts;
 };
 
+Block describe(BasicBlock &BB) {
+  Block B{&BB, {}, {}};
+  DenseMap<unsigned, unsigned> Counts;
+  for (Instruction &I : BB)
+    // The shared body can select between distinct allocas, so omit
+    // lifetime markers. The emitter drops alias-scope metadata along with
+    // other non-debug metadata, so the scope declarations can be omitted.
+    if (!isa<PHINode, DbgInfoIntrinsic>(I) && !I.isTerminator() &&
+        !(UseLTOLowering && isa<LifetimeIntrinsic, NoAliasScopeDeclInst>(I))) {
+      B.Code.push_back(&I);
+      ++Counts[I.getOpcode()];
+    }
+  B.OpcodeCounts.append(Counts.begin(), Counts.end());
+  llvm::sort(B.OpcodeCounts);
+  return B;
+}
+
 SmallVector<Block> describe(Function &F) {
   SmallVector<Block> Blocks;
-  for (BasicBlock &BB : F) {
-    Block &B = Blocks.emplace_back(Block{&BB, {}, {}});
-    DenseMap<unsigned, unsigned> Counts;
-    for (Instruction &I : BB)
-      if (!isa<PHINode>(I) && !I.isTerminator()) {
-        B.Code.push_back(&I);
-        ++Counts[I.getOpcode()];
-      }
-    B.OpcodeCounts.append(Counts.begin(), Counts.end());
-    llvm::sort(B.OpcodeCounts);
-  }
+  for (BasicBlock &BB : F)
+    Blocks.push_back(describe(BB));
   return Blocks;
 }
 
@@ -607,7 +691,8 @@ void retainLoopEntryRuns(ArrayRef<Block> A, ArrayRef<Block> B,
                std::make_move_iterator(Setup.end()));
 }
 
-SmallVector<Pairing> pairBlocks(ArrayRef<Block> A, ArrayRef<Block> B) {
+SmallVector<Pairing> pairBlocks(ArrayRef<Block> A, ArrayRef<Block> B,
+                                bool FuseMatchingCFG = UseLTOLowering) {
   SmallVector<Pairing> Result;
   SmallPtrSet<const BasicBlock *, 16> Used;
   SmallVector<size_t> Order;
@@ -628,7 +713,8 @@ SmallVector<Pairing> pairBlocks(ArrayRef<Block> A, ArrayRef<Block> B) {
                                   : std::nullopt;
       // A shared latch can absorb short runs without the ordinary per-run
       // dispatch cost. Let the final size gate price the combined loop.
-      const unsigned RunCharge = Force || Loops ? 0 : 3;
+      const unsigned RunCharge =
+          Force || Loops ? 0 : (FuseMatchingCFG ? 1 : 3);
       if (opcodeOverlap(LeftBlock, RightBlock) <= Best.Score + RunCharge)
         continue;
       auto Runs = align(LeftBlock, RightBlock);
@@ -651,7 +737,37 @@ SmallVector<Pairing> pairBlocks(ArrayRef<Block> A, ArrayRef<Block> B) {
   return Result;
 }
 
+SmallVector<Pairing> pairCompleteBlocks(ArrayRef<Block> A, ArrayRef<Block> B) {
+  DenseMap<size_t, SmallVector<size_t>> BySize;
+  for (auto [I, Left] : llvm::enumerate(A))
+    if (!Left.Code.empty())
+      BySize[Left.Code.size()].push_back(I);
+  SmallVector<Pairing> Pairs;
+  SmallVector<bool> Used(A.size());
+  for (auto [J, Right] : llvm::enumerate(B)) {
+    auto It = BySize.find(Right.Code.size());
+    if (It == BySize.end())
+      continue;
+    for (size_t I : It->second) {
+      const Block &Left = A[I];
+      if (Used[I] || Left.OpcodeCounts != Right.OpcodeCounts ||
+          !llvm::all_of(llvm::zip(Left.Code, Right.Code), [](auto Insts) {
+            auto [L, R] = Insts;
+            return canShare(*L, *R);
+          }))
+        continue;
+      Used[I] = true;
+      Pairs.push_back({I, J, {{0, 0, Right.Code.size()}},
+                       static_cast<int64_t>(Right.Code.size()), std::nullopt});
+      break;
+    }
+  }
+  return Pairs;
+}
+
 class Emitter {
+  const bool FuseMatchingCFG;
+  const bool CompleteBlockAlignment;
   struct Side {
     Body Source;
     Type *ReturnType;
@@ -748,6 +864,39 @@ class Emitter {
     return Edge;
   }
 
+  BasicBlock *sharedEdge(const Instruction &Left, const Instruction &Right,
+                         unsigned Index, BasicBlock *Destination,
+                         const Values &Local) {
+    auto *L = Left.getSuccessor(Index), *R = Right.getSuccessor(Index);
+    if (L->phis().empty() && R->phis().empty())
+      return Destination;
+    auto *Edge = BasicBlock::Create(Helper->getContext(), "phi.edge", Helper);
+    IRBuilder<> B(Edge);
+    SmallVector<std::pair<AllocaInst *, Value *>> Transfers;
+    SmallDenseMap<AllocaInst *, size_t, 8> TransferIndex;
+    // Compute every incoming value before committing the parallel transfers.
+    // A paired PHI slot receives only the active variant's incoming value.
+    for (const Instruction *Term : {&Left, &Right})
+      for (PHINode &Phi : Term->getSuccessor(Index)->phis()) {
+        if (Phi.use_empty())
+          continue;
+        auto *Slot = slot(&Phi);
+        auto *Incoming =
+            read(Phi.getIncomingValueForBlock(Term->getParent()), Local, B);
+        auto [It, Added] = TransferIndex.try_emplace(Slot, Transfers.size());
+        if (Added) {
+          Transfers.emplace_back(Slot, Incoming);
+        } else {
+          auto &LeftIncoming = Transfers[It->second].second;
+          LeftIncoming = B.CreateSelect(Tag, LeftIncoming, Incoming);
+        }
+      }
+    for (auto [Slot, V] : Transfers)
+      B.CreateStore(V, Slot);
+    B.CreateBr(Destination);
+    return Edge;
+  }
+
   void terminate(unsigned S, BasicBlock *Original, const Values &Local,
                  IRBuilder<> &B) {
     Instruction *Term = Original->getTerminator();
@@ -820,55 +969,55 @@ class Emitter {
     const Values &Local;
   };
 
+  Value *joinOperands(Value *LOp, Value *ROp, Incoming Left, Incoming Right,
+                      const Values &SharedLocal, IRBuilder<> &Shared,
+                      PairStats &Stats) {
+    BasicBlock *Join = Shared.GetInsertBlock();
+    Value *LV = SharedLocal.lookup(LOp), *RV = SharedLocal.lookup(ROp);
+    if (!LV)
+      LV = read(LOp, Left.Local, Left.Builder);
+    if (!RV)
+      RV = read(ROp, Right.Local, Right.Builder);
+    if (LV == RV)
+      return LV;
+
+    ++Stats.OperandChoices;
+    if (Left.Builder.GetInsertBlock() != Join) {
+      auto InJoin = [&](Value *V) {
+        auto *Def = dyn_cast<Instruction>(V);
+        return Def && Def->getParent() == Join;
+      };
+      auto JoinValues = [&](Value *LeftV, Value *RightV) {
+        ++Stats.OperandPHIs;
+        auto *Phi = PHINode::Create(LeftV->getType(), 2, "merge.operand",
+                                    Join->begin());
+        Phi->addIncoming(LeftV, Left.Builder.GetInsertBlock());
+        Phi->addIncoming(RightV, Right.Builder.GetInsertBlock());
+        return Phi;
+      };
+
+      bool LeftLocal = InJoin(LV), RightLocal = InJoin(RV);
+      if (!LeftLocal && !RightLocal)
+        return JoinValues(LV, RV);
+      // Shared definitions are available only after the incoming edges.
+      Value *Inactive = PoisonValue::get(LV->getType());
+      if (LeftLocal && !RightLocal && !isa<Constant, Argument>(RV))
+        RV = JoinValues(Inactive, RV);
+      if (RightLocal && !LeftLocal && !isa<Constant, Argument>(LV))
+        LV = JoinValues(LV, Inactive);
+    }
+    ++Stats.OperandSelects;
+    return Shared.CreateSelect(Tag, LV, RV, "merge.operand.select");
+  }
+
   Instruction *emitShared(Instruction *L, Instruction *R, Incoming Left,
                           Incoming Right, Values &SharedLocal,
                           IRBuilder<> &Shared, PairStats &Stats) {
     SmallVector<Value *> Operands;
     int64_t PreviousChoices = Stats.OperandChoices;
-    BasicBlock *Join = Shared.GetInsertBlock();
-    for (unsigned I = 0; I < L->getNumOperands(); ++I) {
-      Value *LOp = L->getOperand(I), *ROp = R->getOperand(I);
-      Value *LV = SharedLocal.lookup(LOp), *RV = SharedLocal.lookup(ROp);
-      if (!LV)
-        LV = read(LOp, Left.Local, Left.Builder);
-      if (!RV)
-        RV = read(ROp, Right.Local, Right.Builder);
-      if (LV == RV) {
-        Operands.push_back(LV);
-        continue;
-      }
-
-      ++Stats.OperandChoices;
-      if (Left.Builder.GetInsertBlock() != Join) {
-        auto InJoin = [&](Value *V) {
-          auto *Def = dyn_cast<Instruction>(V);
-          return Def && Def->getParent() == Join;
-        };
-        auto JoinValues = [&](Value *LeftV, Value *RightV) {
-          ++Stats.OperandPHIs;
-          auto *Phi = PHINode::Create(LeftV->getType(), 2, "merge.operand",
-                                      Join->begin());
-          Phi->addIncoming(LeftV, Left.Builder.GetInsertBlock());
-          Phi->addIncoming(RightV, Right.Builder.GetInsertBlock());
-          return Phi;
-        };
-
-        bool LeftLocal = InJoin(LV), RightLocal = InJoin(RV);
-        if (!LeftLocal && !RightLocal) {
-          Operands.push_back(JoinValues(LV, RV));
-          continue;
-        }
-        // Shared definitions are available only after the incoming edges.
-        Value *Inactive = PoisonValue::get(LV->getType());
-        if (LeftLocal && !RightLocal && !isa<Constant, Argument>(RV))
-          RV = JoinValues(Inactive, RV);
-        if (RightLocal && !LeftLocal && !isa<Constant, Argument>(LV))
-          LV = JoinValues(LV, Inactive);
-      }
-      ++Stats.OperandSelects;
-      Operands.push_back(
-          Shared.CreateSelect(Tag, LV, RV, "merge.operand.select"));
-    }
+    for (unsigned I = 0; I < L->getNumOperands(); ++I)
+      Operands.push_back(joinOperands(L->getOperand(I), R->getOperand(I),
+                                      Left, Right, SharedLocal, Shared, Stats));
 
     ++Stats.Shared;
     Stats.Perfect += PreviousChoices == Stats.OperandChoices;
@@ -878,10 +1027,75 @@ class Emitter {
     return New;
   }
 
+  bool emitSharedReturn(const Block &A, const Block &B, Incoming Left,
+                        Incoming Right, const Values &SharedLocal,
+                        IRBuilder<> &Builder, PairStats &Stats) {
+    auto *L = dyn_cast<ReturnInst>(A.Original->getTerminator());
+    auto *R = dyn_cast<ReturnInst>(B.Original->getTerminator());
+    if (!L || !R || Sides[0].ReturnType != Sides[1].ReturnType)
+      return false;
+    if (Value *Result = L->getReturnValue())
+      Builder.CreateRet(joinOperands(Result, R->getReturnValue(), Left, Right,
+                                      SharedLocal, Builder, Stats));
+    else
+      Builder.CreateRetVoid();
+    return true;
+  }
+
+  void emitCompletePair(const Block &A, const Block &B, IRBuilder<> &Builder) {
+    Values SharedLocal, Empty;
+    PairStats Stats;
+    Incoming Common{Builder, Empty};
+    for (auto [L, R] : llvm::zip(A.Code, B.Code))
+      emitShared(L, R, Common, Common, SharedLocal, Builder, Stats);
+
+    const auto *L = A.Original->getTerminator();
+    const auto *R = B.Original->getTerminator();
+    auto SharedSuccessor = [&](unsigned I) -> BasicBlock * {
+      auto *Left = L->getSuccessor(I);
+      auto *Right = R->getSuccessor(I);
+      if (!CompleteBlockAlignment &&
+          (!Left->phis().empty() || !Right->phis().empty()))
+        return nullptr;
+      auto *Destination = Sides[0].Entries.lookup(Left);
+      return Destination == Sides[1].Entries.lookup(Right) ? Destination
+                                                         : nullptr;
+    };
+    if (emitSharedReturn(A, B, Common, Common, SharedLocal, Builder, Stats)) {
+      Stats.report(A, B);
+      return;
+    }
+    if (isa<UncondBrInst>(L) && isa<UncondBrInst>(R) &&
+               SharedSuccessor(0)) {
+      Builder.CreateBr(sharedEdge(*L, *R, 0, SharedSuccessor(0), SharedLocal));
+    } else if (isa<CondBrInst>(L) && isa<CondBrInst>(R) &&
+               SharedSuccessor(0) && SharedSuccessor(1)) {
+      Value *Condition = joinOperands(
+          cast<CondBrInst>(L)->getCondition(), cast<CondBrInst>(R)->getCondition(),
+          Common, Common, SharedLocal, Builder, Stats);
+      auto *True = sharedEdge(*L, *R, 0, SharedSuccessor(0), SharedLocal);
+      auto *False = sharedEdge(*L, *R, 1, SharedSuccessor(1), SharedLocal);
+      Builder.CreateCondBr(Condition, True, False);
+    } else {
+      auto *Left = BasicBlock::Create(Helper->getContext(), "left.exit", Helper);
+      auto *Right = BasicBlock::Create(Helper->getContext(), "right.exit", Helper);
+      Builder.CreateCondBr(Tag, Left, Right);
+      IRBuilder<> LeftBuilder(Left), RightBuilder(Right);
+      terminate(0, A.Original, SharedLocal, LeftBuilder);
+      terminate(1, B.Original, SharedLocal, RightBuilder);
+      ++Stats.Splits;
+    }
+    Stats.report(A, B);
+  }
+
   void emitPair(const Block &A, const Block &B, ArrayRef<Run> Runs) {
     LLVMContext &C = Helper->getContext();
     IRBuilder<> LeftBuilder(Sides[0].Entries.lookup(A.Original));
     IRBuilder<> RightBuilder(Sides[1].Entries.lookup(B.Original));
+    if (LeftBuilder.GetInsertBlock() == RightBuilder.GetInsertBlock()) {
+      emitCompletePair(A, B, LeftBuilder);
+      return;
+    }
     Values LeftLocal, RightLocal, Empty;
     size_t LeftIndex = 0, RightIndex = 0;
     PairStats Stats;
@@ -898,6 +1112,19 @@ class Emitter {
         emitShared(A.Code[R.Left + I], B.Code[R.Right + I],
                    {LeftBuilder, Empty}, {RightBuilder, Empty}, SharedLocal,
                    SharedBuilder, Stats);
+
+      // A shared final run can return directly when both variants end here.
+      // This removes an otherwise redundant tag dispatch and pair of exits.
+      if (FuseMatchingCFG && R.Left + R.Count == A.Code.size() &&
+          R.Right + R.Count == B.Code.size() &&
+          emitSharedReturn(A, B, {LeftBuilder, Empty}, {RightBuilder, Empty},
+                           SharedLocal, SharedBuilder, Stats)) {
+          LeftBuilder.CreateBr(Shared);
+          RightBuilder.CreateBr(Shared);
+          Stats.Joins += 2;
+          Stats.report(A, B);
+          return;
+      }
 
       LeftBuilder.CreateBr(Shared);
       RightBuilder.CreateBr(Shared);
@@ -1068,8 +1295,11 @@ class Emitter {
   }
 
 public:
-  Emitter(Module &M, Body A, Body B, ArrayRef<Attribute> CodegenAttributes)
-      : Sides{Side(A), Side(B)} {
+  Emitter(Module &M, Body A, Body B, ArrayRef<Attribute> CodegenAttributes,
+          bool FuseCFG, bool CompleteBlockAlignment = false)
+      : FuseMatchingCFG(FuseCFG),
+        CompleteBlockAlignment(CompleteBlockAlignment),
+        Sides{Side(A), Side(B)} {
     LLVMContext &C = M.getContext();
     SmallVector<Type *> ParameterTypes{Type::getInt1Ty(C)};
     SmallVector<bool> Used(A.F->arg_size());
@@ -1127,6 +1357,31 @@ public:
                      ArrayRef<Pairing> P) {
     std::array<ArrayRef<Block>, 2> Blocks{A, B};
     SmallPtrSet<BasicBlock *, 16> Paired;
+    if (CompleteBlockAlignment)
+      for (const Pairing &Pair : P) {
+        const Block &L = A[Pair.A], &R = B[Pair.B];
+        for (auto [Left, Right] :
+             llvm::zip(L.Original->phis(), R.Original->phis()))
+          if (Left.getType() == Right.getType() && !Left.use_empty() &&
+              !Right.use_empty())
+            Slots[&Right] = slot(&Left);
+        for (auto [Left, Right] : llvm::zip(L.Code, R.Code))
+          if (!Left->use_empty() && !Right->use_empty())
+            Slots[Right] = slot(Left);
+      }
+    if (FuseMatchingCFG)
+      for (const Pairing &Pair : P) {
+        const Block &Left = A[Pair.A], &Right = B[Pair.B];
+        if (Pair.Loops || Pair.Runs.size() != 1 ||
+            Pair.Runs.front().Count != Left.Code.size() ||
+            Pair.Runs.front().Count != Right.Code.size())
+          continue;
+        auto *LeftEntry = Sides[0].Entries.lookup(Left.Original);
+        auto *&RightEntry = Sides[1].Entries[Right.Original];
+        RightEntry->replaceAllUsesWith(LeftEntry);
+        RightEntry->eraseFromParent();
+        RightEntry = LeftEntry;
+      }
     for (const Pairing &Pair : P) {
       if (Pair.Loops)
         emitLoopPair(A[Pair.A], B[Pair.B], Pair.Runs, *Pair.Loops);
@@ -1410,6 +1665,50 @@ void simplify(Function &F, FunctionAnalysisManager &FAM) {
   Cleanup.run(F, FAM);
 }
 
+Function *dropUnusedSelector(Function &Helper, FunctionAnalysisManager &FAM) {
+  if (!Helper.getArg(0)->use_empty())
+    return &Helper;
+  SmallVector<CallInst *> Calls;
+  for (User *U : Helper.users()) {
+    auto *Call = dyn_cast<CallInst>(U);
+    if (!Call || Call->getCalledFunction() != &Helper || Call->isMustTailCall() ||
+        Call->hasOperandBundles())
+      return &Helper;
+    Calls.push_back(Call);
+  }
+
+  auto *Type = FunctionType::get(Helper.getReturnType(),
+                                 Helper.getFunctionType()->params().drop_front(),
+                                 false);
+  auto *Replacement =
+      Function::Create(Type, Helper.getLinkage(), "", *Helper.getParent());
+  Replacement->takeName(&Helper);
+  Replacement->copyAttributesFrom(&Helper);
+  const auto Attributes = Helper.getAttributes();
+  SmallVector<AttributeSet> Parameters;
+  for (const Argument &Arg : llvm::drop_begin(Helper.args()))
+    Parameters.push_back(Attributes.getParamAttrs(Arg.getArgNo()));
+  Replacement->setAttributes(AttributeList::get(
+      Helper.getContext(), Attributes.getFnAttrs(), Attributes.getRetAttrs(),
+      Parameters));
+  Replacement->splice(Replacement->begin(), &Helper);
+  for (auto [Old, New] :
+       llvm::zip(llvm::drop_begin(Helper.args()), Replacement->args()))
+    Old.replaceAllUsesWith(&New);
+  for (CallInst *Old : Calls) {
+    SmallVector<Value *> Args(Old->arg_begin() + 1, Old->arg_end());
+    auto *Call = IRBuilder<>(Old).CreateCall(Replacement, Args);
+    Call->setCallingConv(Old->getCallingConv());
+    Call->setTailCallKind(Old->getTailCallKind());
+    Call->takeName(Old);
+    Old->replaceAllUsesWith(Call);
+    Old->eraseFromParent();
+  }
+  FAM.clear(Helper, Helper.getName());
+  Helper.eraseFromParent();
+  return Replacement;
+}
+
 int64_t sizeCost(const Function &F, const TargetTransformInfo &TTI) {
   int64_t Total = 0;
   for (const Instruction &I : instructions(F))
@@ -1430,13 +1729,12 @@ int64_t sizeCost(const Module &M, const TargetMachine *Target = nullptr) {
   return Total;
 }
 
-Expected<int64_t> objectSize(const Module &M, TargetMachine &Target,
-                             int64_t *TargetEstimate) {
-  auto Copy = CloneModule(M);
-  Copy->setTargetTriple(Target.getTargetTriple());
-  Copy->setDataLayout(Target.createDataLayout());
+Expected<int64_t> emitObjectSize(Module &M, TargetMachine &Target,
+                                 int64_t *TargetEstimate = nullptr) {
+  M.setTargetTriple(Target.getTargetTriple());
+  M.setDataLayout(Target.createDataLayout());
   if (TargetEstimate)
-    *TargetEstimate = sizeCost(*Copy, &Target);
+    *TargetEstimate = sizeCost(M, &Target);
 
   SmallVector<char, 0> Bytes;
   raw_svector_ostream Buffer(Bytes);
@@ -1444,7 +1742,7 @@ Expected<int64_t> objectSize(const Module &M, TargetMachine &Target,
   if (Target.addPassesToEmitFile(Codegen, Buffer, nullptr,
                                  CodeGenFileType::ObjectFile))
     return failure("the target cannot emit an object file");
-  Codegen.run(*Copy);
+  Codegen.run(M);
 
   auto Object = object::ObjectFile::createObjectFile(
       MemoryBufferRef(Buffer.str(), "mergereg.size.o"));
@@ -1457,6 +1755,12 @@ Expected<int64_t> objectSize(const Module &M, TargetMachine &Target,
   return Size;
 }
 
+Expected<int64_t> objectSize(const Module &M, TargetMachine &Target,
+                             int64_t *TargetEstimate = nullptr) {
+  return emitObjectSize(*CloneModule(M), Target, TargetEstimate);
+}
+
+#ifndef MERGEREG_LTO_PLUGIN
 Expected<std::pair<int64_t, int64_t>> compareSize(const Module &Before,
                                                   const Module &After) {
   if (SizeTarget.empty()) {
@@ -1503,6 +1807,7 @@ Expected<std::pair<int64_t, int64_t>> compareSize(const Module &Before,
         {"target_candidate", TargetAfter}});
   return std::make_pair(*Original, *Merged);
 }
+#endif
 
 json::Object countIR(ArrayRef<Function *> Functions) {
   int64_t Blocks = 0, Instructions = 0, Selects = 0, PHIs = 0;
@@ -1535,11 +1840,60 @@ json::Object countIR(ArrayRef<Function *> Functions) {
       {"stores", Stores},     {"calls", Calls}};
 }
 
-Expected<bool> merge(Module &M) {
-  auto A = resolve(M, Left);
+// Equivalent private functions can share a body directly. Keeping their CFG
+// intact also avoids charging speculative dispatch and PHI spill costs to a
+// rewrite that needs neither.
+Function *shareEquivalentWholeFunctions(Function &Left, Function &Right) {
+  if (!Left.hasLocalLinkage() || !Right.hasLocalLinkage() ||
+      Left.hasAddressTaken() || Right.hasAddressTaken() ||
+      Left.getFunctionType() != Right.getFunctionType() ||
+      Left.getCallingConv() != Right.getCallingConv() ||
+      Left.getAttributes() != Right.getAttributes())
+    return nullptr;
+  GlobalNumberState Globals;
+  if (FunctionComparator(&Left, &Right, &Globals).compare() != 0)
+    return nullptr;
+
+  auto *Shared = Function::Create(Left.getFunctionType(), GlobalValue::InternalLinkage,
+                                  Left.getAddressSpace(), "mergereg.shared", Left.getParent());
+  Shared->copyAttributesFrom(&Left);
+  Shared->setComdat(nullptr);
+  ValueToValueMapTy Map;
+  Map[&Left] = Shared;
+  for (auto [Old, New] : llvm::zip(Left.args(), Shared->args()))
+    Map[&Old] = &New;
+  SmallVector<ReturnInst *> Returns;
+  CloneFunctionInto(Shared, &Left, Map, CloneFunctionChangeType::GlobalChanges,
+                    Returns);
+
+  for (Function *F : {&Left, &Right}) {
+    auto Linkage = F->getLinkage();
+    F->deleteBody();
+    F->setLinkage(Linkage);
+    IRBuilder<> Builder(BasicBlock::Create(F->getContext(), "entry", F));
+    SmallVector<Value *> Args;
+    for (Argument &Arg : F->args())
+      Args.push_back(&Arg);
+    auto *Call = Builder.CreateCall(Shared, Args);
+    Call->setCallingConv(Shared->getCallingConv());
+    Call->setTailCallKind(CallInst::TCK_Tail);
+    if (F->getReturnType()->isVoidTy())
+      Builder.CreateRetVoid();
+    else
+      Builder.CreateRet(Call);
+  }
+  return Shared;
+}
+
+Expected<bool> merge(Module &M, StringRef LeftSelection,
+                     StringRef RightSelection, bool VerifyWhole = true,
+                     bool FuseMatchingCFG = UseLTOLowering,
+                     Function **ResultHelper = nullptr,
+                     bool AlignCompleteBlocks = false) {
+  auto A = resolve(M, LeftSelection);
   if (!A)
     return A.takeError();
-  auto B = resolve(M, Right);
+  auto B = resolve(M, RightSelection);
   if (!B)
     return B.takeError();
   if (A->Parent == B->Parent && (A->isWhole() || B->isWhole() ||
@@ -1568,6 +1922,13 @@ Expected<bool> merge(Module &M) {
     return failure(
         "regions have different target, floating-point or frame attributes");
 
+  if (UseLTOLowering && A->isWhole() && B->isWhole())
+    if (auto *Shared = shareEquivalentWholeFunctions(*A->Parent, *B->Parent)) {
+      if (ResultHelper)
+        *ResultHelper = Shared;
+      return true;
+    }
+
   PassBuilder PB;
   LoopAnalysisManager LAM;
   FunctionAnalysisManager FAM;
@@ -1590,13 +1951,19 @@ Expected<bool> merge(Module &M) {
 
   auto LeftBlocks = describe(*LeftBody->F),
        RightBlocks = describe(*RightBody->F);
-  auto Pairs = pairBlocks(LeftBlocks, RightBlocks);
+  SmallVector<Pairing> Pairs;
+  if (AlignCompleteBlocks && FuseMatchingCFG && A->isWhole() && B->isWhole() &&
+      LeftBlocks.size() > 1 && RightBlocks.size() > 1)
+    Pairs = pairCompleteBlocks(LeftBlocks, RightBlocks);
+  const bool PairedComplete = !Pairs.empty();
+  if (!PairedComplete)
+    Pairs = pairBlocks(LeftBlocks, RightBlocks, FuseMatchingCFG);
   if (Pairs.empty())
     return false;
 
-  Emitter Code(M, *LeftBody, *RightBody, Attrs);
+  Emitter Code(M, *LeftBody, *RightBody, Attrs, FuseMatchingCFG, PairedComplete);
   Function &Helper = Code.generate(LeftBlocks, RightBlocks, Pairs);
-  if (verifyFunction(Helper, &errs()))
+  if (verifyFunction(Helper, VerifyWhole ? &errs() : nullptr))
     return failure("generated helper failed LLVM verification");
   Code.promote();
 
@@ -1610,9 +1977,16 @@ Expected<bool> merge(Module &M) {
     replaceBody(*LeftBody, 0, Helper, Code);
     replaceBody(*RightBody, 1, Helper, Code);
     simplify(Helper, FAM);
+    if (FuseMatchingCFG)
+      RetainedHelper = dropUnusedSelector(Helper, FAM);
   }
 
-  if (verifyModule(M, &errs()))
+  bool Invalid = VerifyWhole
+                     ? verifyModule(M, &errs())
+                     : verifyFunction(*A->Parent) ||
+                           (OtherParent && verifyFunction(*OtherParent)) ||
+                           (RetainedHelper && verifyFunction(*RetainedHelper));
+  if (Invalid)
     return failure("rewritten control flow failed LLVM verification");
   simplify(*A->Parent, FAM);
   if (OtherParent)
@@ -1623,9 +1997,24 @@ Expected<bool> merge(Module &M) {
         {"placement", RetainedHelper ? "outlined" : "in-place"},
         {"before", std::move(Before)},
         {"candidate", countIR({A->Parent, OtherParent, RetainedHelper})}});
+  if (ResultHelper)
+    *ResultHelper = RetainedHelper;
   return true;
-}} // namespace
+}
 
+#include "RankRegions.inc"
+#ifdef MERGEREG_LTO_PLUGIN
+#include "MergeRegLTO.inc"
+#endif
+} // namespace
+
+#ifdef MERGEREG_LTO_PLUGIN
+extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo
+llvmGetPassPluginInfo() {
+  return {LLVM_PLUGIN_API_VERSION, "MergeReg", LLVM_VERSION_STRING,
+          registerMergeRegFullLTO};
+}
+#else
 int main(int argc, char **argv) {
   InitLLVM Init(argc, argv);
   cl::ParseCommandLineOptions(argc, argv, "Merge two LLVM IR regions\n");
@@ -1639,8 +2028,39 @@ int main(int argc, char **argv) {
   if (verifyModule(*M, &errs()))
     return 1;
 
+  if (RankMode != RankIndex::Off) {
+    if (Left.getNumOccurrences() || Right.getNumOccurrences() || Force ||
+        !SizeTarget.empty()) {
+      errs() << "mergereg: rank mode takes no region selectors, --force, "
+                "or --size-target\n";
+      return 1;
+    }
+    if (Output != "-" &&
+        (sys::fs::equivalent(Input, Output) ||
+         (!RankWatch.empty() && sys::fs::equivalent(RankWatch, Output)))) {
+      errs() << "mergereg: rank output must differ from the input and watch files\n";
+      return 1;
+    }
+    std::error_code EC;
+    ToolOutputFile Out(Output, EC, sys::fs::OF_Text);
+    if (EC) {
+      errs() << "mergereg: " << EC.message() << '\n';
+      return 1;
+    }
+    if (Error Err = rankRegions(*M, Out.os())) {
+      logAllUnhandledErrors(std::move(Err), errs(), "mergereg: ");
+      return 1;
+    }
+    Out.keep();
+    return 0;
+  }
+  if (Left.empty() || Right.empty()) {
+    errs() << "mergereg: use both --left and --right, or --rank-candidates\n";
+    return 1;
+  }
+
   auto Candidate = CloneModule(*M);
-  auto Merged = merge(*Candidate);
+  auto Merged = merge(*Candidate, Left, Right);
   if (!Merged) {
     logAllUnhandledErrors(Merged.takeError(), errs(), "mergereg: ");
     return 1;
@@ -1675,3 +2095,4 @@ int main(int argc, char **argv) {
   M->print(Out.os(), nullptr);
   Out.keep();
 }
+#endif

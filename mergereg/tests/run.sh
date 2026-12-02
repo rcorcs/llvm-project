@@ -99,6 +99,15 @@ for alignment in lcs run-aware positional; do
     grep -q '"phase":"cleanup"' "$log"
 done
 
+input=$tests/minmax.ll
+output=$out/minmax.ll
+"$merge" "$input" --left=hinted --right=unhinted --force -o "$output"
+"$check" "$input" --check-prefix=MINMAX < "$output"
+compare "$input" "$output"
+for intrinsic in smin.i32 smax.i32 umin.i32 umax.i32 smin.v2i32 fmuladd.f64 fma.f64; do
+    test "$(grep -F " @llvm.$intrinsic(" "$output" | grep -c 'call ')" -eq 1
+done
+
 input=$tests/loop-latch.ll
 output=$out/loop-latch.ll
 log=$out/loop-latch.log
@@ -138,3 +147,48 @@ log=$out/loop-latch-entry-runs.log
 compare "$input" "$output"
 grep -q '"left_block":"odd.preheader".*"shared":1' "$log"
 grep -Eq '^mergereg: (merged|rejected by size model) \(' "$log"
+
+input=$tests/regions.ll
+watch=$out/rank-watch.json
+cat > "$watch" <<'JSON'
+[
+  {"id":"whole","left":"profitable_b","right":"profitable_a"},
+  {"id":"numeric-block","left":"profitable_a:0","right":"profitable_b"},
+  {"id":"missing-boundary","left":"loop_a:head,body","right":"first"},
+  {"id":"overlap","left":"diamond:left","right":"diamond:left"}
+]
+JSON
+for index in shingle minhash; do
+    ranked=$out/rank-$index.jsonl
+    "$merge" "$input" --rank-candidates="$index" --rank-max-blocks=1 \
+        --rank-limit=128 --rank-neighbors=32 --rank-watch="$watch" -o "$ranked"
+    grep '"id":"whole"' "$ranked" | grep -q '"stage":"found"'
+    grep '"id":"numeric-block"' "$ranked" | grep -q '"left_enumerated":true'
+    grep '"id":"missing-boundary"' "$ranked" | grep -q '"stage":"boundary-miss"'
+    grep '"id":"overlap"' "$ranked" | grep -q '"stage":"ineligible"'
+    sed '/"kind":"watch"/d' "$ranked" > "$out/rank-filtered.jsonl"
+    "$merge" "$input" --rank-candidates="$index" --rank-max-blocks=1 \
+        --rank-limit=128 --rank-neighbors=32 -o "$out/rank-unwatched.jsonl"
+    cmp "$out/rank-filtered.jsonl" "$out/rank-unwatched.jsonl"
+    "$merge" "$input" --rank-candidates="$index" --rank-family-cap=1 \
+        --rank-family-scope=windows --rank-align-budget=16 --rank-limit=8 \
+        -o "$out/rank-capped.jsonl"
+    grep '"kind":"summary"' "$out/rank-capped.jsonl" | grep -q '"aligned":16'
+    count=$(grep -c '"kind":"candidate"' "$out/rank-capped.jsonl")
+    test "$count" -gt 0
+    test "$count" -le 8
+    "$merge" "$input" --rank-candidates="$index" --rank-cost-aware \
+        --rank-align-budget=16 --rank-limit=8 -o "$out/rank-cost-aware.jsonl"
+    grep '"kind":"summary"' "$out/rank-cost-aware.jsonl" | grep -q '"aligned":16'
+    count=$(grep -c '"kind":"candidate"' "$out/rank-cost-aware.jsonl")
+    test "$count" -gt 0
+    test "$count" -le 8
+done
+
+cp "$input" "$out/rank-source.ll"
+if "$merge" "$out/rank-source.ll" --rank-candidates=shingle \
+    -o "$out/rank-source.ll" 2>"$out/rank-rejected.log"; then
+    echo "ranker allowed overwriting its input" >&2
+    exit 1
+fi
+cmp "$input" "$out/rank-source.ll"

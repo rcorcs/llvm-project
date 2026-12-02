@@ -39,6 +39,23 @@ Use `--alignment=lcs` for the default bounded longest common subsequence, `--ali
 
 The `size-estimates` record reports generic LLVM TTI code-size units for the original module and the verified candidate. With `--size-target` it also reports the target backend's TTI estimates for the same comparison. The target gate uses emitted object text bytes. See the [TTI profitability study](TTI-COST-STUDY.md).
 
+## Rank candidate pairs
+
+```sh
+build/mergereg input.bc --rank-candidates=shingle --share-loop-latch -o candidates.jsonl
+build/mergereg input.bc --rank-candidates=minhash --share-loop-latch -o candidates-lsh.jsonl
+```
+
+Ranking reads the IR and emits JSON Lines with a summary and ranked `--left` and `--right` selectors. It uses the selected aligner without rewriting or emitting an object. The shingle index searches typed instruction bigrams directly. MinHash/LSH searches buckets built from compact sketches of the same bigrams. Both share the candidate boundaries and search limits. Pass `--rank-watch=pairs.json` to trace a JSON array of objects with string `id`, `left`, and `right` fields without influencing selection. See the [SPEC ranker comparison](REGION-RANK-STUDY.md) for the budgets, trace stages, and replay results.
+
+Use `--rank-family-cap=N` to defer extra boundary variants from the same seed family at the neighbor and alignment shortlists. A cap of zero is the default. Choose `--rank-family-scope=all`, `windows`, or `same-size` to control which variants share the cap. See the [matched-budget family cap study](REGION-RANK-FAMILY-STUDY.md).
+
+Use `--rank-cost-aware` to try prioritizing coverage, live-outs, and compatible loop latches with a smaller alignment and output budget. The [smaller-budget comparison](REGION-RANK-STUDY.md#smaller-candidate-budget) lists the tested settings.
+
+## Full LTO
+
+On Linux, CMake builds `MergeRegLTO.so` when shared libLLVM is available. Load it into LLVM 23 lld for a `-flto=full` link. The standalone plugin searches whole functions, conditional branches, and general regions in order. It screens candidates on their affected functions and can commit multiple merges against a cumulative complete-module object-text baseline. The [Full LTO benchmark setup](experiments/lto/README.md) includes per-candidate attempt tracking, link flags, and the SPEC CPU 2026 runner.
+
 ## How it works
 
 1. Represent both inputs as region bodies. For a multi-entry selection, lower cross-block SSA values before adding a dispatcher that records the actual incoming edge's destination. LLVM's `CodeExtractor` handles partial-region inputs, outputs, and exit dispatch. Whole functions enter the merge engine directly.
@@ -51,7 +68,7 @@ HyFM supplies the block-granular alignment and staged profitability ideas. HyBF'
 
 ## Current scope
 
-- The CLI takes one pair per invocation. Candidate discovery and compiler-pipeline integration are outside this prototype.
+- The CLI can rank candidates or rewrite one explicitly selected pair per invocation. The Full LTO plugin selects candidates automatically on the combined module.
 - Block selections must be disjoint, connected and reachable. The tool checks a conservative subset of LLVM IR. Exception handling, address-taken blocks, unusual calling conventions or ABI attributes, most intrinsics, and stack allocations inside a partial selection are among the cases it rejects.
 - Transformed functions lose their debug information. The emitter drops metadata on the instructions it reconstructs.
 - Object measurement covers text sections before linking. Linked binary size and runtime performance require separate measurements.
